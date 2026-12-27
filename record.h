@@ -9,6 +9,8 @@
 void record_start(const tg_host *host);         /* after the build check */
 int record_runs(void);                          /* any thread */
 int record_press(int trigger, int long_press);  /* any thread, while analog; 0: not ours */
+/* A press that also counts while DJI does not show the start before it yet: a stop once it does, not a second start */
+void record_toggle(int trigger);
 #define RECORD_BY_QUICK_BAR 1
 /* Entry worker, before record_step: another mod asks for a recording to run or not to. The last one counts; it is
  * carried out on the UI thread as soon as the recorder can, and dropped when analog is off */

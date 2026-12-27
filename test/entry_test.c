@@ -180,6 +180,14 @@ static void other_comes(void)
 }
 static void (*meanwhile(void (*fn)(void)))(void) { other.fn = fn; other.over = 0; return other_comes; }
 static void other_ends(void) { pthread_join(other.th, NULL); }
+/* As view/quickkey.c leaves it, `ago` ms after the second push */
+static void push_twice(int ago)
+{
+    char line[24], path[TG_REQUEST_PATH];
+    const int n = snprintf(line, sizeof line, "%lld\n", (long long)uptime_ms() - ago);
+    CHECK(!tg_request_put(g_press, "view", line, (size_t)n, path, sizeof path), "a request");
+}
+static int pushes_left(void) { char path[4][TG_REQUEST_PATH]; return tg_request_list(g_press, path, 4); }
 /* A round of the entry worker, then one of the UI's */
 static void ask_round(int ask) { record_request(ask); record_step(fake_analog, NULL); ui_run(); }
 /* The same with auto recording on, n rounds */
@@ -520,7 +528,18 @@ int main(void)
         CHECK(!quickkey_twice(&first, 1000, 0, 500) && quickkey_twice(&first, 1400, 0, 500), "two pushes close together");
         CHECK(!quickkey_twice(&first, 1500, 0, 500), "a third is a first again");
         CHECK(!quickkey_twice(&first, 2500, 0, 500), "too far apart");
-        CHECK(!quickkey_twice(&first, 2600, 1, 500) && !quickkey_twice(&first, 2700, 0, 500), "one a menu takes counts for nothing");
+        CHECK(!quickkey_twice(&first, 2600, 3600, 500) && !quickkey_twice(&first, 3000, 3600, 500) && !quickkey_twice(&first, 3599, 3600, 500), "in a menu and just after it: nothing");
+        CHECK(!quickkey_twice(&first, 3700, 3600, 500) && quickkey_twice(&first, 4000, 3600, 500), "then two count again");
+        int menu = 0;
+        long long quiet = quickkey_quiet(&menu, 0, 800, 0, 1000);
+        CHECK(!quiet && !menu, "no menu: no pause");
+        quiet = quickkey_quiet(&menu, 1, 1000, quiet, 1000);
+        quiet = quickkey_quiet(&menu, 0, 1200, quiet, 1000);
+        CHECK(quiet == 2200 && !menu, "a menu that closed since the last look: the pause starts now");
+        CHECK(quickkey_quiet(&menu, 0, 1400, quiet, 1000) == 2200, "and is not made longer");
+        const long long wall = 1798000000000;
+        CHECK(quickkey_at(wall - 30, wall, 5000) == 4970, "a push's time on the clock the pause goes by");
+        CHECK(!quickkey_twice(&first, quickkey_at(wall - 300, wall, 5000), 6000, 500) && !quickkey_twice(&first, quickkey_at(wall, wall, 5000), 6000, 500), "so in a menu it is before the end of the pause");
     }
 
     /* ---- another mod asks for a recording: the file ---- */
@@ -638,21 +657,42 @@ int main(void)
         record_request(REC_ASK_START); fake_analog = 0; record_step(0, NULL); ui_run();
         CHECK(D.state == STOPPING && asked_starts == 7, "analog ends: ours stops, whatever is asked");
 
-        /* ---- Back pushed twice: the file, then a press on the UI thread ---- */
-        char press[] = "/tmp/tg-press-XXXXXX";
-        close(mkstemp(press));
-        snprintf(g_press, sizeof g_press, "%s", press);
+        /* ---- Back pushed twice: a request each, then a press on the UI thread ---- */
+        char dir[] = "/tmp/tg-press-XXXXXX";
+        CHECK(mkdtemp(dir) != NULL, "a directory");
+        snprintf(g_press, sizeof g_press, "%s/" TG_RECORD_PRESS_FILE, dir);
         fake_analog = 1; SETTLED(IDLE); record_step(1, NULL); asked_starts = 0;       /* the source is the panel */
-        press_step(1);
-        CHECK(!asked_starts && ui.fn && access(press, F_OK), "Back twice: taken, and left to the UI thread");
+        push_twice(0); press_step(1);
+        CHECK(!asked_starts && ui.fn && !pushes_left(), "Back twice: taken, and left to the UI thread");
         ui_run();
         CHECK(asked_starts == 1 && g_auto == AUTO_OUT, "a press of the pilot's: a start");
         press_step(1);
         CHECK(!ui.fn, "once");
-        D.state = RECORDING; put(press, ""); press_step(1); ui_run();
+        D.state = RECORDING; push_twice(0); press_step(1); ui_run();
         CHECK(D.state == STOPPING, "again: a stop");
-        SETTLED(IDLE); put(press, ""); press_step(0); press_step(1);
-        CHECK(!ui.fn && access(press, F_OK), "analog off: dropped");
+        SETTLED(IDLE); push_twice(0); push_twice(0); press_step(1); ui_run(); D.state = RECORDING;
+        CHECK(asked_starts == 2 && pushes_left() == 1, "two pairs at once: the first");
+        press_step(1); ui_run();
+        CHECK(D.state == STOPPING && !pushes_left(), "and the second the next round");
+        SETTLED(IDLE); push_twice(0); ui.refuses = 1; press_step(1); ui.refuses = 0;
+        CHECK(!ui.fn && pushes_left() == 1, "the UI takes nothing now: kept");
+        press_step(1); ui_run();
+        CHECK(asked_starts == 3 && !pushes_left(), "and taken the next round");
+        SETTLED(IDLE); push_twice(TG_RECORD_PRESS_MS + 100); push_twice(0); press_step(1); ui_run();
+        CHECK(asked_starts == 4 && !pushes_left(), "one that waited too long is dropped, a fresh one after it is not");
+        SETTLED(IDLE); press_record((void *)(intptr_t)(uptime_ms() - TG_RECORD_PRESS_MS - 100));
+        CHECK(asked_starts == 4, "also when it was the UI that took too long");
+        push_twice(-300); press_step(1);
+        CHECK(!ui.fn && !pushes_left(), "one from the future, the clock went back: dropped");
+        SETTLED(IDLE); push_twice(0); press_step(1); ui_run(); D.state = IDLE; push_twice(0); press_step(1); ui_run();
+        CHECK(asked_starts == 5 && g_ask == REC_ASK_STOP, "a pair while DJI does not show the start yet: no second start");
+        ask_round(REC_ASK_NONE);
+        CHECK(g_ask == REC_ASK_STOP, "nor lost");
+        D.state = RECORDING; ask_round(REC_ASK_NONE);
+        CHECK(D.state == STOPPING && !g_ask, "a stop, once it does");
+        push_twice(0); push_twice(0); press_step(0); press_step(1);
+        CHECK(!ui.fn && !pushes_left(), "no picture: dropped");
+        rmdir(dir);
 
         /* ---- recording by itself ---- */
 #define AFRESH() do { fake_analog = 1; SETTLED(IDLE); F_SET(g_ask, REC_ASK_NONE); g_gone = 0; record_auto(0, NULL); asked_starts = 0; } while (0)

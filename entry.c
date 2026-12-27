@@ -253,6 +253,13 @@ static int64_t wall_ms(void)
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+static int64_t uptime_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 static const tg_host *H;
 static char g_dir[96], g_cmd[192], g_conf[192], g_status[192];
 static char g_enter[192], g_menu[192], g_launch[192], g_leave[192];
@@ -483,12 +490,27 @@ static int rec_request(void)
     return n == 2 && !memcmp(v, "on", 2) ? REC_ASK_START : n == 3 && !memcmp(v, "off", 3) ? REC_ASK_STOP : REC_ASK_NONE;
 }
 
-static void press_record(void *arg) { (void)arg; record_press(RECORD_BY_QUICK_BAR, 0); }
-
-/* Back pushed twice (view/quickkey.c) */
-static void press_step(int analog)
+/* One from the future: the wall clock went back before view/quickkey.c read the push */
+static int press_fresh(int64_t at)
 {
-    if (!unlink(g_press) && analog && stock_ui_post(press_record, NULL) < 0) TG_LOG(H, TG_WARN, "recording: Back twice: the UI takes nothing now");
+    const int64_t age = uptime_ms() - at;
+    return age >= 0 && age <= TG_RECORD_PRESS_MS;
+}
+static void press_record(void *at) { if (press_fresh((intptr_t)at)) record_toggle(RECORD_BY_QUICK_BAR); }
+
+/* Back pushed twice (view/quickkey.c), one a round: the recorder needs a moment to show the one before. What the UI does not
+ * take is tried again while it is fresh; later the pilot may have pushed again, or the picture may be gone */
+static void press_step(int viewing)
+{
+    char path[4][TG_REQUEST_PATH], at[24];
+    const int n = tg_request_list(g_press, path, 4);
+    for (int i = 0; i < n; i++) {
+        const int64_t t = read_file(path[i], at, sizeof at) > 0 ? atoll(at) : 0;
+        const int due = viewing && press_fresh(t);
+        if (due && stock_ui_post(press_record, (void *)(intptr_t)t) < 0) return;
+        unlink(path[i]);
+        if (due) return;
+    }
 }
 
 static int auto_rec(void)
@@ -510,7 +532,7 @@ static void stock_ui_step(void)
     }
     if (g_coming > 0) g_coming--;
     stock_ui_set(on || g_coming > 0, connecting, battery, msg);
-    press_step(on);
+    press_step(have && !strncmp(status, "state=viewing\n", 14));
     record_request(rec_request());
     record_auto(on && auto_rec(), have ? status : NULL);
     record_step(on, have ? status : NULL);
@@ -643,7 +665,7 @@ int analog_entry_start(const tg_host *host)
     snprintf(g_rec_taken, sizeof g_rec_taken, "%s.taken", g_rec);
     unlink(g_rec);        /* so is a request */
     snprintf(g_press, sizeof g_press, "%s/" TG_RECORD_PRESS_FILE, g_dir);
-    unlink(g_press);
+    tg_request_drop(g_press);
     pthread_t th;
     pthread_attr_t a;
     pthread_attr_init(&a);

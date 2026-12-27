@@ -522,7 +522,7 @@ void record_request(int ask)
     F_SET(g_auto, AUTO_OUT);
     F_SET(g_ask, ask);
     pthread_mutex_unlock(&g_ask_lock);
-    if (H) TG_LOG(H, TG_INFO, "recording: another mod asks for a %s", ask == REC_ASK_START ? "start" : "stop");
+    if (H) TG_LOG(H, TG_INFO, "recording: asked to %s", ask == REC_ASK_START ? "start" : "stop");
 }
 
 /* One runs or is about to */
@@ -540,6 +540,13 @@ static int auto_withdraw(void)
     if (held) F_SET(g_ask, REC_ASK_NONE);
     pthread_mutex_unlock(&g_ask_lock);
     return held;
+}
+
+void record_toggle(int trigger)
+{
+    const int starting = start_pending();       /* before the state: a start that is over by then shows in it */
+    if (starting && !record_runs()) record_request(REC_ASK_STOP);
+    else record_press(trigger, 0);
 }
 
 void record_auto(int on, const char *status)

@@ -23,7 +23,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
-#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -32,20 +31,21 @@
 #include "tg_request.h"
 
 #define QUICK_ENTRY "analog.1"          /* mod.json's second menu entry (hidden): the quick bar */
+#define PRESS TG_PATH_ANALOG_DIR "/" TG_RECORD_PRESS_FILE
 #define AGAIN_MS 800                    /* one press, one bar: the menu takes ~100 ms to start it */
-#ifndef EVIOCSCLKID                     /* linux/input.h; not in every copy of it */
-#define EVIOCSCLKID _IOW('E', 0xa0, int)
-#endif
 
 static pthread_t g_thread;
 static volatile int g_run, g_started;
+/* Up and Back; one that did not open is -1, which poll passes over */
+static struct pollfd g_keys[2] = { { -1, POLLIN, 0 }, { -1, POLLIN, 0 } };
 
-static long long mono_ms(void)
+static long long clock_ms(clockid_t c)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    clock_gettime(c, &ts);
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+static long long mono_ms(void) { return clock_ms(CLOCK_MONOTONIC); }
 
 static void run_path(char *out, size_t n, const char *name)
 {
@@ -78,35 +78,45 @@ static void open_bar(void)
         fprintf(stderr, "quickkey: no launch request (%s)\n", strerror(errno));
 }
 
-static void press_record(void)
+static void press_record(long long at)
 {
-    const int fd = open(TG_PATH_ANALOG_DIR "/" TG_RECORD_PRESS_FILE, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-    fprintf(stderr, "quickkey: Back twice: %s\n", fd >= 0 ? "record" : strerror(errno));
-    if (fd >= 0) close(fd);
+    char line[24], path[TG_REQUEST_PATH];
+    const int n = snprintf(line, sizeof line, "%lld\n", at);
+    const int r = tg_request_put(PRESS, "view", line, (size_t)n, path, sizeof path);
+    fprintf(stderr, "quickkey: Back twice: %s\n", r ? strerror(errno) : "record");
 }
 
 static int open_key(const char *name)
 {
     char dev[64];
     snprintf(dev, sizeof dev, "/dev/input/%s", name);
-    int fd = open(dev, O_RDONLY | O_NONBLOCK | O_CLOEXEC), clock = CLOCK_MONOTONIC;
+    int fd = open(dev, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) fprintf(stderr, "quickkey: %s: %s\n", dev, strerror(errno));
-    else if (ioctl(fd, EVIOCSCLKID, &clock) < 0) fprintf(stderr, "quickkey: %s: no monotonic times: %s\n", dev, strerror(errno));
     return fd;
 }
 
 static void *watch(void *arg)
 {
     (void)arg;
-    /* a device that did not open is -1, which poll passes over */
-    struct pollfd p[2] = { { open_key(TG_KEY_UP_DEV), POLLIN, 0 }, { open_key(TG_KEY_BACK_DEV), POLLIN, 0 } };
-    long long last = 0, back = 0;
+    struct pollfd *p = g_keys;
+    struct input_event old[16];
+    for (int d = 0; d < 2; d++) while (p[d].fd >= 0 && read(p[d].fd, old, sizeof old) > 0) {}   /* pushed before the lease */
+    long long last = 0, back = 0, quiet = 0;
+    int menu = 1;                       /* the one the picture came from */
     while (g_run && (p[0].fd >= 0 || p[1].fd >= 0)) {
-        if (poll(p, 2, 200) <= 0) continue;
+        const int ready = poll(p, 2, 200);
+        quiet = quickkey_quiet(&menu, buttons_taken(), mono_ms(), quiet, TG_RECORD_AFTER_MENU_MS);
+        if (ready <= 0) continue;
         for (int d = 0; d < 2; d++) {
-            if (!(p[d].revents & POLLIN)) continue;
+            if (!p[d].revents) continue;
             struct input_event ev[16];
-            ssize_t n = read(p[d].fd, ev, sizeof ev);
+            ssize_t n = p[d].revents & POLLIN ? read(p[d].fd, ev, sizeof ev) : 0;
+            if ((p[d].revents & ~POLLIN) || (n < 0 && errno == ENODEV)) {     /* gone: poll would return at once for ever */
+                fprintf(stderr, "quickkey: lost %s\n", d ? "Back" : "the joystick");
+                close(p[d].fd);
+                p[d].fd = -1;
+                continue;
+            }
             for (ssize_t i = 0; i < n / (ssize_t)sizeof ev[0]; i++) {
                 if (ev[i].type != EV_KEY || ev[i].value != 1) continue;
                 const long long now = mono_ms();
@@ -115,15 +125,23 @@ static void *watch(void *arg)
                     last = now;
                     open_bar();
                 } else if (d == 1 && ev[i].code == TG_KEY_BACK_CODE) {
-                    /* when it was pushed, not when read: a late read brings presses far apart together */
-                    const long long at = (long long)ev[i].time.tv_sec * 1000 + ev[i].time.tv_usec / 1000;
-                    if (quickkey_twice(&back, at, buttons_taken(), TG_RECORD_DOUBLE_MS)) press_record();
+                    /* when it was pushed, not when read: a late read brings presses far apart together. Not by EVIOCSCLKID:
+                     * the N3's SELinux may refuse it */
+                    const long long event = (long long)ev[i].time.tv_sec * 1000 + ev[i].time.tv_usec / 1000;
+                    const long long at = quickkey_at(event, clock_ms(CLOCK_REALTIME), now);
+                    if (quickkey_twice(&back, at, quiet, TG_RECORD_DOUBLE_MS)) press_record(at);
                 }
             }
         }
     }
-    for (int d = 0; d < 2; d++) if (p[d].fd >= 0) close(p[d].fd);
     return NULL;
+}
+
+int quickkey_open(void)
+{
+    static const char *const names[2] = { TG_KEY_UP_DEV, TG_KEY_BACK_DEV };
+    for (int d = 0; d < 2; d++) if (g_keys[d].fd < 0) g_keys[d].fd = open_key(names[d]);
+    return g_keys[1].fd >= 0;
 }
 
 void quickkey_start(void)
@@ -135,8 +153,14 @@ void quickkey_start(void)
 
 void quickkey_stop(void)
 {
-    if (!g_started) return;
-    g_run = 0;
-    pthread_join(g_thread, NULL);
-    g_started = 0;
+    if (g_started) {
+        g_run = 0;
+        pthread_join(g_thread, NULL);
+        tg_request_drop(PRESS);         /* the picture goes: what was not taken no longer counts */
+        g_started = 0;
+    }
+    for (int d = 0; d < 2; d++) {
+        if (g_keys[d].fd >= 0) close(g_keys[d].fd);
+        g_keys[d].fd = -1;
+    }
 }
